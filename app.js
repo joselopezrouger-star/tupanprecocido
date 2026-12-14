@@ -34,6 +34,7 @@ async function fetchProductosDeSupabase_() {
     if (p.hidden) out.hidden = true;
     if (p.nuevo) out.nuevo = true;
     if (p.promo_price && Object.keys(p.promo_price).length) out.promoPrice = p.promo_price;
+    if (Number(p.promo_2da_pct) > 0) out.promo2da = Number(p.promo_2da_pct);
     if (p.active_zones && p.active_zones.length) out.activeZones = p.active_zones;
     return out;
   });
@@ -627,12 +628,13 @@ function productCardHTML(product, price, salePrice, featured = false) {
 
   return `
     <div class="product-card${featured ? ' product-card--featured' : ''}" id="card-${product.id}" data-price="${displayPrice}">
-      ${hasPromo ? '<span class="promo-badge">PROMO</span>' : ''}
+      ${hasPromo ? '<span class="promo-badge">PROMO</span>' : (product.promo2da > 0 ? `<span class="promo-badge">2da al ${100 - product.promo2da}%</span>` : '')}
       ${product.nuevo ? '<span class="new-badge">NUEVO</span>' : ''}
       <div class="product-img">${imgContent}</div>
       <div class="product-info">
         <div class="product-top">
           <div class="product-name">${product.name}</div>
+          ${product.promo2da > 0 ? `<div class="promo-2da">🎄 Llevando 2, la segunda ${product.promo2da >= 100 ? 'es gratis' : `tiene ${product.promo2da}% OFF`}${promo2daGrupo(product).length > 1 ? ' (combinables entre sí)' : ''}</div>` : ''}
           ${product.description ? `<div class="product-desc">${featured ? product.description.split('\n').filter(Boolean).map(l => `<span style="display:block">· ${l}</span>`).join('') : product.description}</div>` : ''}
         </div>
         <div class="product-footer">
@@ -753,6 +755,36 @@ function productoDisponible(p) {
   return price !== undefined && price > 0;
 }
 
+// Promo "2da unidad al X% OFF" (promo_2da_pct, se configura en el tablero:
+// Tienda → producto). Las unidades de los productos con la misma promo y la
+// misma categoría se juntan (ej. pan dulce chocolate + frutos secos): se
+// ordenan de más caro a más barato y cada segunda unidad lleva el descuento,
+// así siempre se descuenta la más barata de cada par.
+function promo2daGrupo(p) {
+  return (data.products || []).filter(x => x.promo2da === p.promo2da && (x.categoria || '') === (p.categoria || '') && productoDisponible(x));
+}
+function aplicarPromo2da(items) {
+  const pools = {};
+  items.forEach(it => {
+    it.segOff = 0; it.segImpar = false;
+    const p = it.product;
+    if (!(p.promo2da > 0)) return;
+    const k = (p.categoria || '') + '|' + p.promo2da;
+    (pools[k] = pools[k] || []);
+    for (let i = 0; i < it.qty; i++) pools[k].push(it);
+  });
+  let total = 0;
+  Object.keys(pools).forEach(k => {
+    const u = pools[k].sort((a, b) => b.unit - a.unit);
+    if (u.length % 2) u.forEach(it => { it.segImpar = true; });
+    for (let i = 1; i < u.length; i += 2) {
+      const off = Math.round(u[i].unit * u[i].product.promo2da / 100);
+      u[i].segOff += off; total += off;
+    }
+  });
+  return total;
+}
+
 // todos los números del pedido en un solo lugar (pantalla, barra y WhatsApp usan lo mismo)
 function calcPedido() {
   const items = Object.keys(cart)
@@ -779,7 +811,11 @@ function calcPedido() {
     items.forEach(it => { it.incOff = Math.round(it.incOff * k); });
     incDesc = items.reduce((s, it) => s + it.incOff, 0);
   }
-  const neto = subtotal - incDesc;
+  const segDesc = aplicarPromo2da(items);
+  // no se acumulan: si un producto sumado desde las sugerencias entra en la
+  // promo 2da unidad, vale la promo (más grande) y no el % de la sugerencia
+  items.forEach(it => { if (it.segOff > 0 && it.incOff > 0) { incDesc -= it.incOff; it.incOff = 0; } });
+  const neto = subtotal - incDesc - segDesc;
   let discountAmount = 0, shippingFree = false;
   if (activeDiscount?.type === 'percent') discountAmount = Math.round(neto * activeDiscount.value / 100);
   else if (activeDiscount?.type === 'shipping') shippingFree = true;
@@ -787,7 +823,7 @@ function calcPedido() {
   const afterDisc = neto - discountAmount;
   const shipping = (shippingFree || neto >= freeThreshold || afterDisc >= freeThreshold) ? 0 : shippingCost;
   return {
-    items, subtotal, comboSavings, displaySubtotal: subtotal + comboSavings, incDesc, neto, discountAmount, shippingFree,
+    items, subtotal, comboSavings, displaySubtotal: subtotal + comboSavings, incDesc, segDesc, neto, discountAmount, shippingFree,
     shipping, total: afterDisc + shipping, missing: freeThreshold - neto, shippingCost, baseSinIncentivo,
     unidades: items.reduce((s, i) => s + i.qty, 0)
   };
@@ -861,7 +897,8 @@ function renderCartItems() {
     const isCombo = p.categoria === 'Combos de la semana';
     const basePrice = p.prices[selectedZone.id];
     const savings = isCombo && basePrice > it.unit ? (basePrice - it.unit) * it.qty : 0;
-    const etiqueta = it.incOff > 0 ? `<span class="pi-tag">${it.incPct}% OFF</span>` : (incentivoIds[p.id] ? '<span class="pi-tag pi-tag--s">Sugerido</span>' : '');
+    const etiqueta = it.incOff > 0 ? `<span class="pi-tag">${it.incPct}% OFF</span>` : (it.segOff > 0 ? `<span class="pi-tag">2da al ${100 - p.promo2da}%</span>` : (incentivoIds[p.id] ? '<span class="pi-tag pi-tag--s">Sugerido</span>' : ''));
+    const falta2da = it.segImpar && !it.segOff ? `<div class="pi-ahorro">🎄 Sumá una unidad más y ${p.promo2da >= 100 ? 'te sale gratis' : `tiene ${p.promo2da}% OFF`}</div>` : '';
     return `
       <div class="pedido-item">
         <div class="pi-img">${imgMini(p)}</div>
@@ -869,6 +906,7 @@ function renderCartItems() {
           <div class="pi-name">${p.name}</div>
           <div class="pi-unit">${fmt(it.unit)} c/u ${etiqueta}</div>
           ${savings > 0 ? `<div class="pi-ahorro">🎉 Ahorrás ${fmt(savings)} vs precio individual</div>` : ''}
+          ${falta2da}
         </div>
         <div class="cart-item-controls">
           <button class="qty-btn" onclick="changeQty('${p.id}', -1)" aria-label="Quitar uno">−</button>
@@ -876,8 +914,8 @@ function renderCartItems() {
           <button class="qty-btn" onclick="changeQty('${p.id}', 1)" aria-label="Sumar uno">+</button>
         </div>
         <div class="pi-total">
-          ${it.incOff > 0 ? `<span class="pi-tachado">${fmt(it.line)}</span>` : ''}
-          <span>${fmt(it.line - it.incOff)}</span>
+          ${it.incOff + it.segOff > 0 ? `<span class="pi-tachado">${fmt(it.line)}</span>` : ''}
+          <span>${fmt(it.line - it.incOff - it.segOff)}</span>
         </div>
       </div>`;
   }).join('');
@@ -909,6 +947,7 @@ function renderCartItems() {
     <div class="summary-row"><span>Subtotal</span><span>${fmt(T.displaySubtotal)}</span></div>
     ${T.comboSavings > 0 ? `<div class="summary-row discount"><span>💰 Descuento combo semanal</span><span>-${fmt(T.comboSavings)}</span></div>` : ''}
     ${T.incDesc > 0 ? `<div class="summary-row discount"><span>🎁 Descuento por sumar productos</span><span>-${fmt(T.incDesc)}</span></div>` : ''}
+    ${T.segDesc > 0 ? `<div class="summary-row discount"><span>🎄 Promo 2da unidad</span><span>-${fmt(T.segDesc)}</span></div>` : ''}
     ${discountRowHTML}
     <div class="summary-row"><span>Envío</span><span>${T.shipping === 0 ? 'Gratis' : fmt(T.shipping)}</span></div>
     <div class="summary-row total"><span>Total</span><span>${fmt(T.total)}</span></div>`;
@@ -987,11 +1026,11 @@ function guardarPedidoTienda_(T, pagoLabel, v) {
       zona_id: selectedZone.id, zona: selectedZone.name, pago: pagoLabel,
       items: T.items.map(it => ({
         id: it.product.id, name: it.product.name, qty: it.qty, unit: it.unit, line: it.line,
-        inc_off: it.incOff || 0, sugerido: !!incentivoIds[it.product.id],
+        inc_off: it.incOff || 0, seg_off: it.segOff || 0, sugerido: !!incentivoIds[it.product.id],
         ...(it.product.categoria === 'Combos de la semana' ? { combo: String(it.product.description || '').split('\n').map(x => x.trim()).filter(Boolean) } : {})
       })),
       subtotal: T.displaySubtotal, desc_combo: T.comboSavings, desc_incentivo: T.incDesc,
-      desc_cupon: T.discountAmount, cupon: activeDiscount ? (activeDiscount.label || '') : '',
+      desc_segunda: T.segDesc || 0, desc_cupon: T.discountAmount, cupon: activeDiscount ? (activeDiscount.label || '') : '',
       envio_gratis_cupon: activeDiscount?.type === 'shipping',
       premio: activeDiscount?.type === 'product' ? { label: activeDiscount.label, product_id: activeDiscount.productId || '' } : null,
       envio: T.shipping, total: T.total,
@@ -1011,7 +1050,7 @@ function sendWhatsApp() {
   const T = calcPedido();
   if (!T.items.length || !paymentMethod) return;
   const lines = T.items.map(it =>
-    `• [${it.qty}x] ${it.product.name}   ${fmt(it.line - it.incOff)}${incentivoIds[it.product.id] ? (it.incOff > 0 ? ` (sugerido con ${it.incPct}% OFF)` : ' (sugerido)') : ''}`
+    `• [${it.qty}x] ${it.product.name}   ${fmt(it.line - it.incOff - it.segOff)}${incentivoIds[it.product.id] ? (it.incOff > 0 ? ` (sugerido con ${it.incPct}% OFF)` : ' (sugerido)') : ''}`
   ).join('\n');
   const pagoLabel = paymentMethod === 'transferencia' ? 'Transferencia bancaria' : 'Efectivo';
   const parts = [
@@ -1024,6 +1063,7 @@ function sendWhatsApp() {
     `Subtotal: ${fmt(T.displaySubtotal)}`,
     ...(T.comboSavings > 0 ? [`💰 Descuento combo semanal: -${fmt(T.comboSavings)}`] : []),
     ...(T.incDesc > 0 ? [`🎁 Descuento por sumar productos: -${fmt(T.incDesc)}`] : []),
+    ...(T.segDesc > 0 ? [`🎄 Promo 2da unidad: -${fmt(T.segDesc)}`] : []),
     ...(activeDiscount?.type === 'percent' && T.discountAmount > 0 ? [`${activeDiscount.value}% OFF: -${fmt(T.discountAmount)}`] : []),
     ...(activeDiscount?.type === 'shipping' ? [`Descuento: Envio gratis`] : []),
     ...(activeDiscount?.type === 'product' ? [`Premio: ${activeDiscount.label}`] : []),
